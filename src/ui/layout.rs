@@ -30,12 +30,6 @@ pub struct WidgetPlacement {
     pub dpi: u32,
 }
 
-impl WidgetPlacement {
-    pub fn scale_factor(self) -> f32 {
-        self.dpi.max(96) as f32 / BASE_DPI
-    }
-}
-
 /// Computes the widget's position in screen coordinates,
 /// vertically centered in `Shell_TrayWnd` and anchored near `TrayNotifyWnd`.
 pub fn compute_placement(

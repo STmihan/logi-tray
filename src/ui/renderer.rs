@@ -10,7 +10,7 @@ use windows::Win32::Graphics::Direct2D::Common::{
 use windows::Win32::Graphics::Direct2D::{
     D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_RENDER_TARGET_PROPERTIES,
     D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE, D2D1CreateFactory,
-    ID2D1DCRenderTarget, ID2D1Factory, ID2D1PathGeometry,
+    ID2D1DCRenderTarget, ID2D1Factory, ID2D1PathGeometry, ID2D1SolidColorBrush,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
@@ -114,6 +114,7 @@ struct Geometries {
 /// Native Direct2D + DirectWrite renderer producing 1-to-1 visuals with i-overlay's `logi-battery`.
 pub struct Renderer {
     render_target: ID2D1DCRenderTarget,
+    brush: ID2D1SolidColorBrush,
     dwrite: IDWriteFactory,
     text_format: IDWriteTextFormat,
     geometries: Geometries,
@@ -140,6 +141,19 @@ impl Renderer {
         unsafe {
             render_target.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
         }
+
+        let brush = unsafe {
+            render_target.CreateSolidColorBrush(
+                &D2D1_COLOR_F {
+                    r: COLOR_TEXT.0,
+                    g: COLOR_TEXT.1,
+                    b: COLOR_TEXT.2,
+                    a: 1.0,
+                },
+                None,
+            )
+        }
+        .map_err(|e| format!("CreateSolidColorBrush failed: {e}"))?;
 
         let dwrite: IDWriteFactory = unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED) }
             .map_err(|e| format!("DWriteCreateFactory failed: {e}"))?;
@@ -173,6 +187,7 @@ impl Renderer {
 
         Ok(Self {
             render_target,
+            brush,
             dwrite,
             text_format,
             geometries,
@@ -210,27 +225,33 @@ impl Renderer {
             }));
         }
 
-        let mut x = PADDING_LEFT_DIP;
-        x += self.draw_gauge(
-            x,
-            &self.geometries.headset,
-            &self.geometries.headset_charging,
-            headset,
-        )?;
-        x += GAUGE_SPACING_DIP;
-        let _ = self.draw_gauge(
-            x,
-            &self.geometries.mouse,
-            &self.geometries.mouse_charging,
-            mouse,
-        )?;
+        let draw_result = (|| -> Result<(), String> {
+            let mut x = PADDING_LEFT_DIP;
+            x += self.draw_gauge(
+                x,
+                &self.geometries.headset,
+                &self.geometries.headset_charging,
+                headset,
+            )?;
+            x += GAUGE_SPACING_DIP;
+            let _ = self.draw_gauge(
+                x,
+                &self.geometries.mouse,
+                &self.geometries.mouse_charging,
+                mouse,
+            )?;
+            Ok(())
+        })();
 
-        unsafe {
+        // Always pair BeginDraw with EndDraw so the render target never stays stuck.
+        let end_result = unsafe {
             self.render_target
                 .EndDraw(None, None)
-                .map_err(|e| format!("EndDraw failed: {e}"))?;
-        }
-        Ok(())
+                .map_err(|e| format!("EndDraw failed: {e}"))
+        };
+
+        draw_result?;
+        end_result
     }
 
     fn draw_gauge(
@@ -242,11 +263,9 @@ impl Renderer {
     ) -> Result<f32, String> {
         let (r, g, b) = if state.low { COLOR_LOW } else { COLOR_TEXT };
         let a = if state.online { 1.0 } else { OFFLINE_OPACITY };
-        let brush = unsafe {
-            self.render_target
-                .CreateSolidColorBrush(&D2D1_COLOR_F { r, g, b, a }, None)
+        unsafe {
+            self.brush.SetColor(&D2D1_COLOR_F { r, g, b, a });
         }
-        .map_err(|e| format!("CreateSolidColorBrush failed: {e}"))?;
 
         let icon_y = (WIDGET_HEIGHT_DIP - ICON_SIZE_DIP) / 2.0;
         let scale = ICON_SIZE_DIP / ICON_VIEWBOX;
@@ -262,26 +281,23 @@ impl Renderer {
         unsafe {
             self.render_target.SetTransform(&transform);
             let main_geom = if state.charging { charging_icon } else { icon };
-            self.render_target.FillGeometry(main_geom, &brush, None);
+            self.render_target
+                .FillGeometry(main_geom, &self.brush, None);
             if state.charging {
                 self.render_target
-                    .FillGeometry(&self.geometries.bolt, &brush, None);
+                    .FillGeometry(&self.geometries.bolt, &self.brush, None);
             }
             self.render_target.SetTransform(&Matrix3x2::identity());
         }
 
-        let label = if state.known {
-            format!("{}%", state.percent)
-        } else {
-            "–".to_owned()
-        };
-        let wide: Vec<u16> = label.encode_utf16().collect();
+        let mut wide_buf = [0u16; 4];
+        let wide = format_percent_utf16(state, &mut wide_buf);
         let text_x = x + ICON_SIZE_DIP + ICON_TEXT_GAP_DIP;
         let max_width = (WIDGET_WIDTH_DIP - text_x).max(1.0);
 
         let text_layout = unsafe {
             self.dwrite
-                .CreateTextLayout(&wide, &self.text_format, max_width, WIDGET_HEIGHT_DIP)
+                .CreateTextLayout(wide, &self.text_format, max_width, WIDGET_HEIGHT_DIP)
         }
         .map_err(|e| format!("CreateTextLayout failed: {e}"))?;
 
@@ -291,11 +307,39 @@ impl Renderer {
             self.render_target.DrawTextLayout(
                 Vector2 { X: text_x, Y: 0.0 },
                 &text_layout,
-                &brush,
+                &self.brush,
                 D2D1_DRAW_TEXT_OPTIONS_NONE,
             );
         }
 
         Ok(ICON_SIZE_DIP + ICON_TEXT_GAP_DIP + metrics.widthIncludingTrailingWhitespace)
     }
+}
+
+fn format_percent_utf16<'a>(state: &DeviceState, buf: &'a mut [u16; 4]) -> &'a [u16] {
+    if !state.known {
+        buf[0] = '–' as u16;
+        return &buf[..1];
+    }
+    let p = state.percent.min(100);
+    let mut len = 0;
+    if p >= 100 {
+        buf[len] = b'1' as u16;
+        len += 1;
+        buf[len] = b'0' as u16;
+        len += 1;
+        buf[len] = b'0' as u16;
+        len += 1;
+    } else if p >= 10 {
+        buf[len] = (b'0' + p / 10) as u16;
+        len += 1;
+        buf[len] = (b'0' + p % 10) as u16;
+        len += 1;
+    } else {
+        buf[len] = (b'0' + p) as u16;
+        len += 1;
+    }
+    buf[len] = b'%' as u16;
+    len += 1;
+    &buf[..len]
 }

@@ -50,8 +50,13 @@ impl TrayIcon {
             hIcon: icon,
             ..Default::default()
         };
-        let encoded: Vec<u16> = tooltip.encode_utf16().take(data.szTip.len() - 1).collect();
-        data.szTip[..encoded.len()].copy_from_slice(&encoded);
+        let max_chars = data.szTip.len() - 1;
+        for (dst, unit) in data.szTip[..max_chars]
+            .iter_mut()
+            .zip(tooltip.encode_utf16())
+        {
+            *dst = unit;
+        }
         data
     }
 }

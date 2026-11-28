@@ -22,6 +22,9 @@ impl Surface {
             ));
         }
         let memory_dc = unsafe { CreateCompatibleDC(None) };
+        if memory_dc.is_invalid() {
+            return Err("CreateCompatibleDC failed".to_owned());
+        }
         let bitmap_info = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
                 biSize: size_of::<BITMAPINFOHEADER>() as u32,

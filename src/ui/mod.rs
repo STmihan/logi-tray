@@ -237,9 +237,19 @@ impl Drop for TaskbarWidgetWindow {
     }
 }
 
+struct OwnedIcon(HICON);
+
+impl Drop for OwnedIcon {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = DestroyIcon(self.0);
+        }
+    }
+}
+
 struct ControlTray {
     tray: TrayIcon,
-    hicon: HICON,
+    icon: OwnedIcon,
 }
 
 impl ControlTray {
@@ -259,22 +269,14 @@ impl ControlTray {
             )
         }
         .map_err(|e| format!("cannot load embedded app icon: {e}"))?;
-        let hicon = HICON(handle.0);
+        let icon = OwnedIcon(HICON(handle.0));
         let mut tray = TrayIcon::new(controller, CONTROL_TRAY_ICON_ID, WM_APP_TRAY);
-        tray.add(hicon, "logi-tray")?;
-        Ok(Self { tray, hicon })
+        tray.add(icon.0, "logi-tray")?;
+        Ok(Self { tray, icon })
     }
 
     fn readd(&mut self) {
-        let _ = self.tray.readd(self.hicon, "logi-tray");
-    }
-}
-
-impl Drop for ControlTray {
-    fn drop(&mut self) {
-        unsafe {
-            let _ = DestroyIcon(self.hicon);
-        }
+        let _ = self.tray.readd(self.icon.0, "logi-tray");
     }
 }
 
@@ -353,20 +355,46 @@ impl AppState {
         }
     }
 
-    fn render(&self) {
+    fn render(&mut self) {
         let Some(widget) = &self.widget else { return };
-        if self
-            .renderer
-            .render(
-                &widget.surface,
-                widget.placement.dpi,
-                &self.headset,
-                &self.mouse,
-            )
-            .is_ok()
-        {
+        let rendered = self.renderer.render(
+            &widget.surface,
+            widget.placement.dpi,
+            &self.headset,
+            &self.mouse,
+        );
+        if rendered.is_ok() {
             widget.present();
+            return;
         }
+        // Recover from D2DERR_RECREATE_TARGET (e.g. GPU driver reset or RDP reconnect).
+        if let Ok(fresh) = Renderer::new() {
+            self.renderer = fresh;
+            if let Some(widget) = &self.widget {
+                if self
+                    .renderer
+                    .render(
+                        &widget.surface,
+                        widget.placement.dpi,
+                        &self.headset,
+                        &self.mouse,
+                    )
+                    .is_ok()
+                {
+                    widget.present();
+                }
+            }
+        }
+    }
+
+    fn open_menu(&self) {
+        show_context_menu(
+            self.controller,
+            &self.headset,
+            &self.mouse,
+            self.autostart.as_ref(),
+            &*self.on_refresh,
+        );
     }
 }
 
@@ -381,9 +409,9 @@ pub struct TaskbarApp {
 impl TaskbarApp {
     pub fn create() -> Result<Self, String> {
         register_window_classes()?;
+        let renderer = Renderer::new()?;
         let controller = create_controller_window()?;
         let taskbar_created_msg = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
-        let renderer = Renderer::new()?;
 
         let control_tray = ControlTray::create(controller).ok();
         let autostart = std::env::current_exe()
@@ -567,11 +595,10 @@ fn is_desktop_shell_window(hwnd: HWND) -> bool {
     if len == 0 {
         return false;
     }
-    let class = String::from_utf16_lossy(&buf[..len]);
-    matches!(
-        class.as_str(),
-        "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
-    )
+    let class = &buf[..len];
+    ["Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd"]
+        .iter()
+        .any(|name| class.iter().copied().eq(name.encode_utf16()))
 }
 
 /// Returns false when the taskbar is hidden or covered by a fullscreen app on its monitor.
@@ -686,24 +713,12 @@ unsafe extern "system" fn controller_wnd_proc(
             if msg == WM_APP_TRAY {
                 let mouse_msg = (lparam.0 & 0xFFFF) as u32;
                 if matches!(mouse_msg, WM_RBUTTONUP | WM_CONTEXTMENU | WM_LBUTTONUP) {
-                    show_context_menu(
-                        state.controller,
-                        &state.headset,
-                        &state.mouse,
-                        state.autostart.as_ref(),
-                        &*state.on_refresh,
-                    );
+                    state.open_menu();
                 }
                 return LRESULT(0);
             }
             if msg == WM_APP_CONTEXT_MENU {
-                show_context_menu(
-                    state.controller,
-                    &state.headset,
-                    &state.mouse,
-                    state.autostart.as_ref(),
-                    &*state.on_refresh,
-                );
+                state.open_menu();
                 return LRESULT(0);
             }
             if msg == WM_TIMER && wparam.0 == TIMER_SYNC_ID {
