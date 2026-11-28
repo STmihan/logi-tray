@@ -1,19 +1,16 @@
 pub mod autostart;
+mod icons;
 pub mod layout;
-mod pixel;
+pub mod renderer;
 mod surface;
 mod tray_icon;
 
 use crate::model::{DeviceKind, DeviceState, DeviceUpdate};
 use autostart::Autostart;
 use layout::{ScreenRect, WidgetPlacement};
-use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
-use slint::platform::{Platform, WindowAdapter, WindowEvent};
-use slint::{ComponentHandle, PhysicalSize, PlatformError};
+use renderer::Renderer;
 use std::cell::RefCell;
-use std::rc::Rc;
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::time::{Duration, Instant};
 use surface::Surface;
 use tray_icon::TrayIcon;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
@@ -38,8 +35,6 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_EX_TOOLWINDOW, WS_OVERLAPPED, WS_POPUP,
 };
 use windows::core::{HSTRING, PCWSTR, w};
-
-slint::include_modules!();
 
 const CONTROLLER_CLASS: PCWSTR = w!("logi-tray-taskbar-controller");
 const WIDGET_CLASS: PCWSTR = w!("logi-tray-taskbar-widget");
@@ -72,25 +67,6 @@ impl UiHandle {
                 let _ = PostMessageW(Some(hwnd), WM_APP_UPDATE, WPARAM(0), LPARAM(0));
             }
         }
-    }
-}
-
-struct SlintPlatform {
-    window: RefCell<Option<Rc<MinimalSoftwareWindow>>>,
-    started: Instant,
-}
-
-impl Platform for SlintPlatform {
-    fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, PlatformError> {
-        self.window
-            .borrow_mut()
-            .take()
-            .map(|w| w as Rc<dyn WindowAdapter>)
-            .ok_or_else(|| PlatformError::Other("Slint window already created".into()))
-    }
-
-    fn duration_since_start(&self) -> Duration {
-        self.started.elapsed()
     }
 }
 
@@ -305,8 +281,7 @@ impl Drop for ControlTray {
 struct AppState {
     controller: HWND,
     taskbar_created_msg: u32,
-    slint_window: Rc<MinimalSoftwareWindow>,
-    view: View,
+    renderer: Renderer,
     widget: Option<TaskbarWidgetWindow>,
     control_tray: Option<ControlTray>,
     headset: DeviceState,
@@ -323,19 +298,17 @@ impl AppState {
             match update.kind {
                 DeviceKind::Headset if self.headset != update.state => {
                     self.headset = update.state;
-                    apply_headset(&self.view, &self.headset);
                     changed = true;
                 }
                 DeviceKind::Mouse if self.mouse != update.state => {
                     self.mouse = update.state;
-                    apply_mouse(&self.view, &self.mouse);
                     changed = true;
                 }
                 _ => {}
             }
         }
         if changed {
-            self.render(false);
+            self.render();
         }
     }
 
@@ -360,8 +333,7 @@ impl AppState {
             {
                 widget.set_visible(should_show);
                 self.widget = Some(widget);
-                self.configure_slint_size(placement);
-                self.render(true);
+                self.render();
             }
             return;
         }
@@ -373,8 +345,7 @@ impl AppState {
             }
             if let Ok(resized) = widget.reposition(placement) {
                 if resized {
-                    self.configure_slint_size(placement);
-                    self.render(true);
+                    self.render();
                 } else {
                     widget.keep_above_taskbar();
                 }
@@ -382,43 +353,24 @@ impl AppState {
         }
     }
 
-    fn configure_slint_size(&self, placement: WidgetPlacement) {
-        self.slint_window
-            .dispatch_event(WindowEvent::ScaleFactorChanged {
-                scale_factor: placement.scale_factor(),
-            });
-        self.slint_window.set_size(PhysicalSize::new(
-            placement.width as u32,
-            placement.height as u32,
-        ));
-        self.slint_window.request_redraw();
-    }
-
-    fn render(&mut self, full_repaint: bool) {
-        let Some(widget) = &mut self.widget else {
-            return;
-        };
-        if full_repaint {
-            self.slint_window.request_redraw();
-        }
-        let stride = widget.surface.stride();
-        let pixels = widget.surface.pixels_mut();
-        let rendered = self.slint_window.draw_if_needed(|renderer| {
-            let mode = if full_repaint {
-                RepaintBufferType::NewBuffer
-            } else {
-                RepaintBufferType::ReusedBuffer
-            };
-            renderer.set_repaint_buffer_type(mode);
-            renderer.render(pixels, stride);
-        });
-        if rendered || full_repaint {
+    fn render(&self) {
+        let Some(widget) = &self.widget else { return };
+        if self
+            .renderer
+            .render(
+                &widget.surface,
+                widget.placement.dpi,
+                &self.headset,
+                &self.mouse,
+            )
+            .is_ok()
+        {
             widget.present();
         }
     }
 }
 
-/// Visual layer displaying a 1-to-1 Slint widget anchored on the Windows taskbar,
+/// Visual layer displaying a native Direct2D/DirectWrite widget anchored on the Windows taskbar,
 /// plus a tray icon for reliable menu/Exit access.
 pub struct TaskbarApp {
     controller: HWND,
@@ -431,17 +383,7 @@ impl TaskbarApp {
         register_window_classes()?;
         let controller = create_controller_window()?;
         let taskbar_created_msg = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
-
-        let slint_window = MinimalSoftwareWindow::new(RepaintBufferType::ReusedBuffer);
-        slint::platform::set_platform(Box::new(SlintPlatform {
-            window: RefCell::new(Some(Rc::clone(&slint_window))),
-            started: Instant::now(),
-        }))
-        .map_err(|e| format!("cannot install Slint platform: {e}"))?;
-
-        let view = View::new().map_err(|e| format!("cannot create Slint view: {e}"))?;
-        view.show()
-            .map_err(|e| format!("cannot show Slint view: {e}"))?;
+        let renderer = Renderer::new()?;
 
         let control_tray = ControlTray::create(controller).ok();
         let autostart = std::env::current_exe()
@@ -456,8 +398,7 @@ impl TaskbarApp {
         let mut app_state = AppState {
             controller,
             taskbar_created_msg,
-            slint_window,
-            view,
+            renderer,
             widget: None,
             control_tray,
             headset: DeviceState::default(),
@@ -497,7 +438,6 @@ impl TaskbarApp {
             }
             let _ = KillTimer(Some(self.controller), TIMER_SYNC_ID);
             SetWindowLongPtrW(self.controller, GWLP_USERDATA, 0);
-            let _ = self.state.borrow().view.hide();
             self.state.borrow_mut().widget = None;
             self.state.borrow_mut().control_tray = None;
             let _ = DestroyWindow(self.controller);
@@ -590,22 +530,6 @@ fn show_context_menu(
             _ => {}
         }
     }
-}
-
-fn apply_headset(view: &View, state: &DeviceState) {
-    view.set_headset_known(state.known);
-    view.set_headset_online(state.online);
-    view.set_headset_percent(i32::from(state.percent));
-    view.set_headset_low(state.low);
-    view.set_headset_charging(state.charging);
-}
-
-fn apply_mouse(view: &View, state: &DeviceState) {
-    view.set_mouse_known(state.known);
-    view.set_mouse_online(state.online);
-    view.set_mouse_percent(i32::from(state.percent));
-    view.set_mouse_low(state.low);
-    view.set_mouse_charging(state.charging);
 }
 
 fn window_rect(hwnd: HWND) -> Option<ScreenRect> {

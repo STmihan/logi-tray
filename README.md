@@ -11,8 +11,8 @@ Lightweight Windows taskbar battery widget for Logitech wireless peripherals —
 * **Direct USB HID reading (no G HUB required):**
   * **Mouse:** Logitech HID++ 2.0 mice over LIGHTSPEED receiver or USB cable (`0x1004` Unified Battery / `0x1000` Battery Status), with instant USB plug/unplug detection.
   * **Headset:** Logitech G435 LIGHTSPEED dongle (`046D:0ADF`), using the headset's own voltage table and live MMI charging indications.
-* **Taskbar integration:** renders a crisp Slint widget anchored to the Windows taskbar, stays visible when the taskbar gains focus, hides automatically under fullscreen apps, and includes a system tray menu (`Refresh now`, `Start with Windows`, `Exit`).
-* **Clean separation:** `src/data` (HID polling & device protocols) is decoupled from `src/ui` (Slint rendering & Win32 taskbar/tray windowing) via `src/model.rs`.
+* **Taskbar integration:** renders a crisp native Direct2D/DirectWrite widget anchored to the Windows taskbar, stays visible when the taskbar gains focus, hides automatically under fullscreen apps, and includes a system tray menu (`Refresh now`, `Start with Windows`, `Exit`).
+* **Clean separation:** `src/data` (HID polling & device protocols) is decoupled from `src/ui` (Direct2D rendering & Win32 taskbar/tray windowing) via `src/model.rs`.
 
 ## Build & Test
 

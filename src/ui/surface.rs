@@ -1,4 +1,3 @@
-use super::pixel::BgraPremultiplied;
 use windows::Win32::Foundation::SIZE;
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS,
@@ -11,7 +10,6 @@ pub struct Surface {
     memory_dc: HDC,
     bitmap: HBITMAP,
     previous_object: HGDIOBJ,
-    pixels: *mut BgraPremultiplied,
     size: SIZE,
 }
 
@@ -63,7 +61,6 @@ impl Surface {
             memory_dc,
             bitmap,
             previous_object,
-            pixels: bits.cast(),
             size,
         })
     }
@@ -72,17 +69,8 @@ impl Surface {
         self.size
     }
 
-    pub fn stride(&self) -> usize {
-        self.size.cx as usize
-    }
-
     pub fn dc(&self) -> HDC {
         self.memory_dc
-    }
-
-    pub fn pixels_mut(&mut self) -> &mut [BgraPremultiplied] {
-        let count = (self.size.cx * self.size.cy) as usize;
-        unsafe { std::slice::from_raw_parts_mut(self.pixels, count) }
     }
 }
 
